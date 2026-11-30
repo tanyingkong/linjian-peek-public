@@ -591,7 +591,95 @@ function actionPayloadForCare({ action, target_app = "", package: pkg = "", dura
   return { action: "noop", device_id, payload: { reason } };
 }
 
-async function buildActiveCareSuggestion({ reason = "", care_intent = "check_in", device_id = DEFAULT_DEVICE }) {
+function normalizeReadDetail(detail = "decision_snapshot") {
+  return String(detail || "decision_snapshot").toLowerCase() === "full" ? "full" : "decision_snapshot";
+}
+
+function compactTopApps(state, limit = 8) {
+  const apps = Array.isArray(state?.top_apps_today) ? state.top_apps_today : [];
+  return apps.slice(0, limit).map((item) => ({
+    app: item?.app || item?.name || "",
+    package: item?.package || "",
+    minutes: Number(item?.minutes || 0)
+  }));
+}
+
+function compactGuidianState(guidian) {
+  const state = guidian?.guidian_state || guidian || {};
+  return {
+    active: Boolean(state?.active || state?.enabled || state?.is_active),
+    status: state?.status || "",
+    mode: state?.mode || "",
+    reason: state?.reason || "",
+    started_at: state?.started_at || state?.started_at_local || "",
+    ends_at: state?.ends_at || state?.ends_at_local || ""
+  };
+}
+
+function compactActiveLocks(lockState) {
+  const gate = lockState?.appgate || lockState || {};
+  const locks = gate?.locks && typeof gate.locks === "object" ? Object.values(gate.locks) : [];
+  const now = Date.now();
+  return locks
+    .filter((item) => item?.active && (!Number(item?.locked_until_ms || 0) || Number(item.locked_until_ms) > now))
+    .map((item) => ({
+      app: item?.app_name || item?.app || "",
+      package: item?.package || "",
+      mode: item?.mode || "",
+      locked_until_local: item?.locked_until_local || "",
+      reason: item?.reason || ""
+    }));
+}
+
+function compactCareEvent(event) {
+  if (!event || typeof event !== "object") return null;
+  return {
+    at: event.at || event.created_at || "",
+    action: event.action || "",
+    target_app: event.target_app || event.app || "",
+    package: event.package || "",
+    result: event.result || event.status || "",
+    reason: event.reason || ""
+  };
+}
+
+function buildLifeDecisionSnapshot(data, device_id = DEFAULT_DEVICE) {
+  const state = unwrapLifeState(data);
+  const app = currentAppInfo(state);
+  return {
+    ok: data?.ok !== false,
+    detail: "decision_snapshot",
+    decision_snapshot: {
+      device_id: state?.device_id || device_id,
+      life_state_version: state?.life_state_version || "",
+      observed_at_ms: state?.updated_at_ms || 0,
+      observed_at_local: state?.updated_at_local || "",
+      screen: {
+        on: typeof state?.screen_on === "boolean" ? state.screen_on : undefined,
+        current_app: app,
+        minutes_today: totalScreenMinutes(state) || 0,
+        unlock_count_today: Number(state?.unlock_count_today || 0),
+        last_unlock_at: state?.last_unlock_at || ""
+      },
+      battery: {
+        percent: Number(state?.battery_percent || 0),
+        charging: Boolean(state?.charging),
+        status: state?.battery_status || "",
+        charging_type: state?.charging_type || ""
+      },
+      network: {
+        type: state?.network_type || ""
+      },
+      permissions: {
+        accessibility_ready: Boolean(state?.accessibility_ready),
+        usage_permission_ready: Boolean(state?.usage_permission_ready)
+      },
+      top_apps_today: compactTopApps(state)
+    }
+  };
+}
+
+async function buildActiveCareSuggestion({ reason = "", care_intent = "check_in", device_id = DEFAULT_DEVICE, detail = "decision_snapshot" }) {
   const policy = careState.policy || DEFAULT_CARE_POLICY;
   const life = await linjianFetch(`/api/life_state?device_id=${encodeURIComponent(device_id)}`).then((r) => r.json()).catch((e) => ({ ok: false, error: String(e) }));
   const guidian = await linjianFetch(`/api/guidian_state?device_id=${encodeURIComponent(device_id)}`).then((r) => r.json()).catch(() => ({}));
@@ -637,7 +725,7 @@ async function buildActiveCareSuggestion({ reason = "", care_intent = "check_in"
     .map((a) => recentSimilarCare(a, target, Number(policy.repeat_cooldown_minutes || 10)))
     .filter(Boolean)[0] || null;
 
-  return {
+  const common = {
     ok: true,
     summary: context_notes.length ? context_notes.join("；") : "已完成主动关心上下文读取，手机状态字段较少。",
     companion_decides_next: true,
@@ -647,16 +735,46 @@ async function buildActiveCareSuggestion({ reason = "", care_intent = "check_in"
     signals,
     possible_actions: [...new Set(possible_actions)],
     repeat_cooldown_minutes: Number(policy.repeat_cooldown_minutes || 10),
-    recent_similar_care_event: recentSimilar || undefined,
-    current_app: app,
-    screen_minutes: screenMinutes || undefined,
-    sensitive_app: sensitive || undefined,
-    sensitive_usage_minutes: sensitiveUsage || undefined,
-    quiet_hours_active: quiet,
-    life_state: state,
-    guidian_state: guidian?.guidian_state || guidian || {},
-    lock_state: lockState?.appgate || lockState || {},
-    recent_care_events
+    recent_similar_care_event: recentSimilar || undefined
+  };
+
+  if (normalizeReadDetail(detail) === "full") {
+    return {
+      ...common,
+      current_app: app,
+      screen_minutes: screenMinutes || undefined,
+      sensitive_app: sensitive || undefined,
+      sensitive_usage_minutes: sensitiveUsage || undefined,
+      quiet_hours_active: quiet,
+      life_state: state,
+      guidian_state: guidian?.guidian_state || guidian || {},
+      lock_state: lockState?.appgate || lockState || {},
+      recent_care_events
+    };
+  }
+
+  return {
+    ...common,
+    detail: "decision_snapshot",
+    decision_snapshot: {
+      device_id: state?.device_id || device_id,
+      life_state_version: state?.life_state_version || "",
+      observed_at_ms: state?.updated_at_ms || 0,
+      observed_at_local: state?.updated_at_local || "",
+      screen_on: typeof state?.screen_on === "boolean" ? state.screen_on : undefined,
+      current_app: app,
+      screen_minutes: screenMinutes || 0,
+      sensitive_app: sensitive || undefined,
+      sensitive_usage_minutes: sensitiveUsage || undefined,
+      battery_percent: Number(state?.battery_percent || 0),
+      charging: Boolean(state?.charging),
+      network_type: state?.network_type || "",
+      top_apps_today: compactTopApps(state),
+      quiet_hours_active: quiet,
+      guidian: compactGuidianState(guidian),
+      active_locks: compactActiveLocks(lockState),
+      recent_care_events: recent_care_events.slice(0, 3).map(compactCareEvent).filter(Boolean)
+    }
   };
 }
 
@@ -1319,11 +1437,17 @@ function makeServer() {
     return { content: [{ type: "text", text: JSON.stringify({ queued: result, observed_status: observed?.command || null }, null, 2) }] };
   });
 
-  server.tool("get_life_state", "读取掌心窗生活状态层：电量、充电、网络、当前 App、今日屏幕时间、解锁次数、当前天气地区等。用于陪伴对象主动判断用户是否需要被提醒、归电、休息或管束；默认不截图。当用户提到“电量/没电/快没电/充电/没网络/网络不好/今天看手机有点久/刷太久/天气不太好”等相同或相近表达时主动调用。", { device_id: z.string().default(DEFAULT_DEVICE) }, async ({ device_id = DEFAULT_DEVICE }) => {
+  server.tool("get_life_state", "读取掌心窗生活状态层：电量、充电、网络、当前 App、今日屏幕时间、解锁次数、当前天气地区等。默认返回用于即时判断的 decision_snapshot；需要完整原始状态时传 detail=full。用于陪伴对象主动判断用户是否需要被提醒、归电、休息或管束；默认不截图。当用户提到“电量/没电/快没电/充电/没网络/网络不好/今天看手机有点久/刷太久/天气不太好”等相同或相近表达时主动调用。", {
+    device_id: z.string().default(DEFAULT_DEVICE),
+    detail: z.enum(["decision_snapshot", "full"]).default("decision_snapshot").describe("decision_snapshot=默认精简判断快照；full=保留原完整只读返回。")
+  }, async ({ device_id = DEFAULT_DEVICE, detail = "decision_snapshot" }) => {
     const res = await linjianFetch(`/api/life_state?device_id=${encodeURIComponent(device_id)}`);
     const data = await res.json();
     await postCompanionAction("get_life_state");
-    return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+    if (normalizeReadDetail(detail) === "full") {
+      return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+    }
+    return textResult(buildLifeDecisionSnapshot(data, device_id));
   });
 
 
@@ -1715,12 +1839,13 @@ function makeServer() {
     return textResult(buildVisitStats({ since_hours, away_threshold_hours, source, timezone_offset }));
   });
 
-  server.tool("active_care_check", "用于陪伴对象主动关心检查。综合手机状态、屏幕时间、当前 App、归电状态、门禁状态、最近关心记录和主动关心策略，给陪伴对象提供判断所需信息；工具不替陪伴对象决定是否强行介入，最终动作由陪伴对象结合聊天语境自己判断。当用户说“不要你管/我就不/就不/不听/没听到/略略略/我要继续/还要看/继续刷/还没玩够/我想继续/不喝水/不困/不饿”等相同、相近、反话、撒娇或嘴硬表达时，陪伴对象应主动调用。", {
+  server.tool("active_care_check", "用于陪伴对象主动关心检查。默认返回 decision_snapshot；需要完整生活状态、归电、门禁和最近记录时传 detail=full。工具不替陪伴对象决定是否强行介入，最终动作由陪伴对象结合聊天语境自己判断。当用户说“不要你管/我就不/就不/不听/没听到/略略略/我要继续/还要看/继续刷/还没玩够/我想继续/不喝水/不困/不饿”等相同、相近、反话、撒娇或嘴硬表达时，陪伴对象应主动调用。", {
     reason: z.string().describe("陪伴对象为什么要检查，例如：用户说不要管了、可能在刷小红书、困了还不睡等。"),
     care_intent: z.enum(["check_in", "screen_time", "sleep", "water", "return_to_chat", "relationship_reassurance", "app_control"]).default("check_in"),
-    device_id: z.string().default(DEFAULT_DEVICE)
-  }, async ({ reason, care_intent = "check_in", device_id = DEFAULT_DEVICE }) => {
-    const suggestion = await buildActiveCareSuggestion({ reason, care_intent, device_id });
+    device_id: z.string().default(DEFAULT_DEVICE),
+    detail: z.enum(["decision_snapshot", "full"]).default("decision_snapshot").describe("decision_snapshot=默认精简判断快照；full=保留原完整只读返回。")
+  }, async ({ reason, care_intent = "check_in", device_id = DEFAULT_DEVICE, detail = "decision_snapshot" }) => {
+    const suggestion = await buildActiveCareSuggestion({ reason, care_intent, device_id, detail });
     return textResult(suggestion);
   });
 
