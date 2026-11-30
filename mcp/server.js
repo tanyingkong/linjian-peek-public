@@ -607,12 +607,15 @@ function compactTopApps(state, limit = 8) {
 function compactGuidianState(guidian) {
   const state = guidian?.guidian_state || guidian || {};
   return {
-    active: Boolean(state?.active || state?.enabled || state?.is_active),
-    status: state?.status || "",
-    mode: state?.mode || "",
-    reason: state?.reason || "",
-    started_at: state?.started_at || state?.started_at_local || "",
-    ends_at: state?.ends_at || state?.ends_at_local || ""
+    enabled: Boolean(state?.enabled),
+    in_quiet_time: Boolean(state?.in_quiet_time),
+    today_count: Number(state?.today_count || 0),
+    daily_max: Number(state?.daily_max || 0),
+    last_return_at: state?.last_return_at || "",
+    last_return_source: state?.last_return_source || "",
+    next_prompt_after: state?.next_prompt_after || "",
+    due_but_not_shown: Boolean(state?.due_but_not_shown),
+    last_skip_reason: state?.last_skip_reason || ""
   };
 }
 
